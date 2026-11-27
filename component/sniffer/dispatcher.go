@@ -3,6 +3,8 @@ package sniffer
 import (
 	"bufio"
 	"errors"
+	"io"
+	"net"
 	"net/netip"
 	"time"
 
@@ -146,7 +148,12 @@ func (sd *Dispatcher) TCPSniff(conn *N.BufferedConn, metadata *C.Metadata) bool 
 
 		host, config, err := sd.sniffDomain(conn, metadata)
 		if err != nil {
-			if !forceSniffer {
+			// An empty connection closed before sending any bytes says nothing
+			// about whether this destination supports sniffing. In particular,
+			// speculative pre-connects must not poison the shared destination
+			// skip list. Keep counting timeouts for server-first protocols.
+			emptyClose := conn.Buffered() == 0 && (errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed))
+			if !forceSniffer && !emptyClose {
 				sd.cacheSniffFailed(metadata)
 			}
 			log.Debugln("[Sniffer] All sniffing sniff failed with from [%s:%d] to [%s:%d]", metadata.SrcIP, metadata.SrcPort, metadata.String(), metadata.DstPort)

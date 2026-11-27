@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"os"
 	"testing"
 	"time"
 
@@ -393,6 +394,60 @@ func TestDispatcherMultipleSniffers(t *testing.T) {
 		assert.True(t, cached)
 		assert.Equal(t, uint8(1), failures)
 		assert.True(t, raw.deadline.IsZero(), "read deadline was not cleared")
+	})
+
+	t.Run("does not cache empty connection closures", func(t *testing.T) {
+		successful := &stubSniffer{reply: func([]byte) (string, error) {
+			return "example.com", nil
+		}}
+		sd, err := NewDispatcher(&Config{Enable: true, ParsePureIp: true})
+		assert.NoError(t, err)
+		sd.sniffers = []configuredSniffer{{Sniffer: successful}}
+		metadata := &C.Metadata{
+			NetWork: C.TCP,
+			DstIP:   netip.MustParseAddr("192.0.2.1"),
+			DstPort: 443,
+		}
+
+		for _, closeErr := range []error{io.EOF, net.ErrClosed} {
+			for i := 0; i < 6; i++ {
+				raw := &chunkedConn{t: t, readErr: closeErr}
+				sniffed := sd.TCPSniff(N.NewBufferedConn(raw), metadata)
+
+				assert.False(t, sniffed)
+				assert.False(t, raw.closed)
+				_, cached := sd.skipList.Get(metadata.AddrPort())
+				assert.False(t, cached, "empty close %v was cached", closeErr)
+			}
+		}
+
+		raw := &chunkedConn{t: t, chunks: [][]byte{[]byte("client hello")}}
+		sniffed := sd.TCPSniff(N.NewBufferedConn(raw), metadata)
+
+		assert.True(t, sniffed, "valid traffic must still be sniffed after empty pre-connects")
+		assert.Equal(t, "example.com", metadata.SniffHost)
+	})
+
+	t.Run("continues to cache server-first timeouts", func(t *testing.T) {
+		waiting := &stubSniffer{reply: func([]byte) (string, error) {
+			return "", needAtLeast(2)
+		}}
+		sd, err := NewDispatcher(&Config{Enable: true, ParsePureIp: true})
+		assert.NoError(t, err)
+		sd.sniffers = []configuredSniffer{{Sniffer: waiting}}
+		metadata := &C.Metadata{
+			NetWork: C.TCP,
+			DstIP:   netip.MustParseAddr("192.0.2.2"),
+			DstPort: 443,
+		}
+		raw := &chunkedConn{t: t, readErr: os.ErrDeadlineExceeded}
+
+		sniffed := sd.TCPSniff(N.NewBufferedConn(raw), metadata)
+
+		assert.False(t, sniffed)
+		failures, cached := sd.skipList.Get(metadata.AddrPort())
+		assert.True(t, cached)
+		assert.Equal(t, uint8(1), failures)
 	})
 
 	t.Run("does not cache a forced initial read failure", func(t *testing.T) {
