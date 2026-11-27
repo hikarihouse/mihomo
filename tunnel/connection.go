@@ -9,6 +9,7 @@ import (
 	"time"
 
 	N "github.com/metacubex/mihomo/common/net"
+	"github.com/metacubex/mihomo/component/resolver"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
 )
@@ -22,6 +23,23 @@ type packetSender struct {
 	originToTarget map[string]netip.Addr
 	targetToOrigin map[netip.Addr]netip.Addr
 	mappingMutex   sync.RWMutex
+}
+
+// ResolveUDP can block on DNS I/O. Keep a small bounded resolver pool and
+// reorder its results before writing so packet and write-back order is stable.
+const packetResolveWorkerCount = 2
+
+type packetResolveJob struct {
+	sequence uint64
+	packet   C.PacketAdapter
+}
+
+type packetResolveResult struct {
+	sequence         uint64
+	packet           C.PacketAdapter
+	addr             *net.UDPAddr
+	originMetadata   *C.Metadata
+	resolvedMetadata *C.Metadata
 }
 
 // newPacketSender return a chan based C.PacketSender
@@ -62,55 +80,148 @@ func (s *packetSender) RestoreReadFrom(addr netip.Addr) netip.Addr {
 	return addr
 }
 
-func (s *packetSender) processPacket(pc C.PacketConn, packet C.PacketAdapter) {
-	defer packet.Drop()
+func (s *packetSender) resolvePacket(pc C.PacketConn, packet C.PacketAdapter) packetResolveResult {
+	result := packetResolveResult{packet: packet}
 	metadata := packet.Metadata()
-
-	var addr *net.UDPAddr
 
 	s.mappingMutex.RLock()
 	targetAddr := s.originToTarget[metadata.String()]
 	s.mappingMutex.RUnlock()
 
 	if targetAddr.IsValid() {
-		addr = net.UDPAddrFromAddrPort(netip.AddrPortFrom(targetAddr, metadata.DstPort))
+		result.addr = net.UDPAddrFromAddrPort(netip.AddrPortFrom(targetAddr, metadata.DstPort))
+		return result
 	}
 
-	if addr == nil {
-		originMetadata := metadata  // save origin metadata
-		metadata = metadata.Clone() // don't modify PacketAdapter's metadata
+	originMetadata := metadata  // save origin metadata
+	metadata = metadata.Clone() // don't modify PacketAdapter's metadata
 
-		_ = preHandleMetadata(metadata) // error was pre-checked
-		metadata = metadata.Pure()
-		if metadata.Host != "" {
-			// TODO: ResolveUDP may take a long time to block the Process loop
-			//       but we want keep sequence sending so can't open a new goroutine
-			if err := pc.ResolveUDP(s.ctx, metadata); err != nil {
-				log.Warnln("[UDP] Resolve Ip error: %s", err)
-				return
-			}
+	_ = preHandleMetadata(metadata) // error was pre-checked
+	metadata = metadata.Pure()
+	if metadata.Host != "" {
+		ctx, cancel := context.WithTimeout(s.ctx, resolver.DefaultDNSTimeout)
+		err := pc.ResolveUDP(ctx, metadata)
+		cancel()
+		if err != nil {
+			log.Warnln("[UDP] Resolve Ip error: %s", err)
+			return result
 		}
-
-		if !metadata.DstIP.IsValid() {
-			log.Warnln("[UDP] Destination ip not valid: %#v", metadata)
-			return
-		}
-		s.AddMapping(originMetadata, metadata)
-		addr = metadata.UDPAddr()
 	}
-	_ = handleUDPToRemote(packet, pc, addr)
+
+	if !metadata.DstIP.IsValid() {
+		log.Warnln("[UDP] Destination ip not valid: %#v", metadata)
+		return result
+	}
+
+	result.originMetadata = originMetadata
+	result.resolvedMetadata = metadata
+	return result
+}
+
+func (s *packetSender) sendPacket(pc C.PacketConn, result packetResolveResult) {
+	defer result.packet.Drop()
+
+	addr := result.addr
+	if result.resolvedMetadata != nil {
+		// Commit mappings in packet order. Concurrent DNS replies can complete out of
+		// order, but the first packet for an origin must still choose its NAT target.
+		s.AddMapping(result.originMetadata, result.resolvedMetadata)
+		s.mappingMutex.RLock()
+		targetAddr := s.originToTarget[result.originMetadata.String()]
+		s.mappingMutex.RUnlock()
+		if targetAddr.IsValid() {
+			addr = net.UDPAddrFromAddrPort(netip.AddrPortFrom(targetAddr, result.resolvedMetadata.DstPort))
+		}
+	}
+
+	if addr != nil {
+		_ = handleUDPToRemote(result.packet, pc, addr)
+	}
 }
 
 func (s *packetSender) Process(pc C.PacketConn, proxy C.WriteBackProxy) {
+	const maxInFlight = packetResolveWorkerCount * 2
+
+	jobs := make(chan packetResolveJob, maxInFlight)
+	results := make(chan packetResolveResult, maxInFlight)
+	var workers sync.WaitGroup
+	for i := 0; i < packetResolveWorkerCount; i++ {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			for job := range jobs {
+				result := s.resolvePacket(pc, job.packet)
+				result.sequence = job.sequence
+				select {
+				case results <- result:
+				case <-s.ctx.Done():
+					job.packet.Drop()
+				}
+			}
+		}()
+	}
+	defer func() {
+		close(jobs)
+		go func() {
+			workers.Wait()
+			close(results)
+		}()
+		// Any results not committed before cancellation still own their packets.
+		for result := range results {
+			result.packet.Drop()
+		}
+	}()
+
+	completed := make(map[uint64]packetResolveResult, maxInFlight)
+	var nextSequence, nextToSend uint64
+	inFlight := 0
+	packets := (<-chan C.PacketAdapter)(s.ch)
+
 	for {
+		if s.ctx.Err() != nil {
+			for _, result := range completed {
+				result.packet.Drop()
+			}
+			return
+		}
+		if inFlight >= maxInFlight {
+			packets = nil
+		} else {
+			packets = s.ch
+		}
+
 		select {
 		case <-s.ctx.Done():
-			return // sender closed
-		case packet := <-s.ch:
-			if proxy != nil {
-				proxy.UpdateWriteBack(packet)
+			for _, result := range completed {
+				result.packet.Drop()
 			}
-			s.processPacket(pc, packet)
+			return // sender closed
+		case packet := <-packets:
+			jobs <- packetResolveJob{sequence: nextSequence, packet: packet}
+			nextSequence++
+			inFlight++
+		case result := <-results:
+			if s.ctx.Err() != nil {
+				result.packet.Drop()
+				for _, pending := range completed {
+					pending.packet.Drop()
+				}
+				return
+			}
+			completed[result.sequence] = result
+			for {
+				ready, ok := completed[nextToSend]
+				if !ok {
+					break
+				}
+				delete(completed, nextToSend)
+				if proxy != nil {
+					proxy.UpdateWriteBack(ready.packet)
+				}
+				s.sendPacket(pc, ready)
+				nextToSend++
+				inFlight--
+			}
 		}
 	}
 }

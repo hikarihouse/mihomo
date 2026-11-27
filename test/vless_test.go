@@ -11,7 +11,6 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-// TODO: fix udp test
 func TestMihomo_VlessTLS(t *testing.T) {
 	cfg := &container.Config{
 		Image:        ImageVmess,
@@ -41,16 +40,17 @@ func TestMihomo_VlessTLS(t *testing.T) {
 		SkipCertVerify: true,
 		ServerName:     "example.org",
 		UDP:            true,
+		PacketAddr:     true, // Use the legacy packet encoding with the V2Fly server.
 	})
 	if err != nil {
 		assert.FailNow(t, err.Error())
 	}
+	assert.True(t, proxy.SupportUDP(), "VLESS TLS test must exercise UDP")
 
 	time.Sleep(waitTime)
 	testSuit(t, proxy)
 }
 
-// TODO: fix udp test
 func TestMihomo_VlessXTLS(t *testing.T) {
 	cfg := &container.Config{
 		Image:        ImageXray,
@@ -80,17 +80,18 @@ func TestMihomo_VlessXTLS(t *testing.T) {
 		SkipCertVerify: true,
 		ServerName:     "example.org",
 		UDP:            true,
+		XUDP:           true, // Exercise Xray's XUDP support.
 		Flow:           "xtls-rprx-direct",
 	})
 	if err != nil {
 		assert.FailNow(t, err.Error())
 	}
+	assert.True(t, proxy.SupportUDP(), "VLESS XTLS test must exercise UDP")
 
 	time.Sleep(waitTime)
 	testSuit(t, proxy)
 }
 
-// TODO: fix udp test
 func TestMihomo_VlessWS(t *testing.T) {
 	cfg := &container.Config{
 		Image:        ImageVmess,
@@ -121,10 +122,12 @@ func TestMihomo_VlessWS(t *testing.T) {
 		ServerName:     "example.org",
 		Network:        "ws",
 		UDP:            true,
+		PacketAddr:     true, // Use the legacy packet encoding with the V2Fly server.
 	})
 	if err != nil {
 		assert.FailNow(t, err.Error())
 	}
+	assert.True(t, proxy.SupportUDP(), "VLESS WebSocket test must exercise UDP")
 
 	time.Sleep(waitTime)
 	testSuit(t, proxy)
