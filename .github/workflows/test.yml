@@ -6,11 +6,13 @@ on:
       - "README.md"
       - ".github/ISSUE_TEMPLATE/**"
     branches:
+      - main
       - Alpha
     tags:
       - "v*"
   pull_request:
     branches:
+      - main
       - Alpha
 
 jobs:
