@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"sort"
 	"time"
 
 	"github.com/metacubex/mihomo/common/callback"
@@ -27,6 +28,71 @@ type URLTest struct {
 	disableUDP     bool
 	fastNode       C.Proxy
 	fastSingle     *singledo.Single[C.Proxy]
+	challengerName string
+	challengerRuns int
+	challengerAt   time.Time
+}
+
+const (
+	urlTestHistoryWindow = 5
+	urlTestStableRuns    = 2
+)
+
+type urlTestScore struct {
+	delay       uint16
+	successRate int
+	samples     int
+	lastSample  time.Time
+}
+
+func scoreURLTestProxy(proxy C.Proxy, url string) urlTestScore {
+	state, ok := proxy.ExtraDelayHistories()[url]
+	if !ok || len(state.History) == 0 {
+		return urlTestScore{delay: proxy.LastDelayForTestUrl(url)}
+	}
+
+	history := state.History
+	if len(history) > urlTestHistoryWindow {
+		history = history[len(history)-urlTestHistoryWindow:]
+	}
+	score := urlTestScore{samples: len(history), lastSample: history[len(history)-1].Time}
+	delays := make([]int, 0, len(history))
+	for _, record := range history {
+		if record.Delay == 0 {
+			continue
+		}
+		delays = append(delays, int(record.Delay))
+	}
+	if len(delays) == 0 {
+		score.delay = ^uint16(0)
+		return score
+	}
+	score.successRate = len(delays) * 100 / score.samples
+	sort.Ints(delays)
+	middle := len(delays) / 2
+	if len(delays)%2 == 0 {
+		score.delay = uint16((delays[middle-1] + delays[middle]) / 2)
+	} else {
+		score.delay = uint16(delays[middle])
+	}
+	return score
+}
+
+func urlTestScoreValue(score urlTestScore) int {
+	if score.samples == 0 {
+		return int(score.delay)
+	}
+	// Penalize intermittent failures while using the median to ignore isolated
+	// latency spikes. The penalty scales with latency and is capped at 100%.
+	penaltyBase := int(score.delay)
+	if penaltyBase < 100 {
+		penaltyBase = 100
+	}
+	return int(score.delay) + penaltyBase*(100-score.successRate)/100
+}
+
+func urlTestScoreBetter(candidate, current urlTestScore, tolerance uint16) bool {
+	return urlTestScoreValue(candidate)+int(tolerance) < urlTestScoreValue(current)
 }
 
 func (u *URLTest) Now() string {
@@ -50,6 +116,7 @@ func (u *URLTest) Set(name string) error {
 
 func (u *URLTest) ForceSet(name string) {
 	u.selected = name
+	u.resetChallenger()
 	u.fastSingle.Reset()
 }
 
@@ -115,29 +182,59 @@ func (u *URLTest) fast(touch bool) C.Proxy {
 			}
 		}
 
-		fast := proxies[0]
-		minDelay := fast.LastDelayForTestUrl(u.testUrl)
-		fastNotExist := true
-
-		for _, proxy := range proxies[1:] {
-			if u.fastNode != nil && proxy.Name() == u.fastNode.Name() {
-				fastNotExist = false
-			}
-
+		var fast C.Proxy
+		var fastScore urlTestScore
+		for _, proxy := range proxies {
 			if !proxy.AliveForTestUrl(u.testUrl) {
 				continue
 			}
-
-			delay := proxy.LastDelayForTestUrl(u.testUrl)
-			if delay < minDelay {
-				fast = proxy
-				minDelay = delay
+			score := scoreURLTestProxy(proxy, u.testUrl)
+			if fast == nil || urlTestScoreBetter(score, fastScore, 0) {
+				fast, fastScore = proxy, score
 			}
-
 		}
-		// tolerance
-		if u.fastNode == nil || fastNotExist || !u.fastNode.AliveForTestUrl(u.testUrl) || u.fastNode.LastDelayForTestUrl(u.testUrl) > fast.LastDelayForTestUrl(u.testUrl)+u.tolerance {
+		if fast == nil {
+			fast = proxies[0]
+		}
+
+		var currentNode C.Proxy
+		if u.fastNode != nil {
+			for _, proxy := range proxies {
+				if proxy.Name() == u.fastNode.Name() {
+					currentNode = proxy
+					break
+				}
+			}
+		}
+		if currentNode == nil || !currentNode.AliveForTestUrl(u.testUrl) {
 			u.fastNode = fast
+			u.resetChallenger()
+			return u.fastNode, nil
+		}
+		if fast.Name() == currentNode.Name() {
+			u.fastNode = currentNode
+			u.resetChallenger()
+			return u.fastNode, nil
+		}
+
+		currentScore := scoreURLTestProxy(currentNode, u.testUrl)
+		if !urlTestScoreBetter(fastScore, currentScore, u.tolerance) {
+			u.resetChallenger()
+			return u.fastNode, nil
+		}
+
+		if u.challengerName != fast.Name() {
+			u.challengerName = fast.Name()
+			u.challengerRuns = 0
+			u.challengerAt = time.Time{}
+		}
+		if fastScore.lastSample.After(u.challengerAt) {
+			u.challengerRuns++
+			u.challengerAt = fastScore.lastSample
+		}
+		if u.challengerRuns >= urlTestStableRuns {
+			u.fastNode = fast
+			u.resetChallenger()
 		}
 		return u.fastNode, nil
 	})
@@ -146,6 +243,12 @@ func (u *URLTest) fast(touch bool) C.Proxy {
 	}
 
 	return elm
+}
+
+func (u *URLTest) resetChallenger() {
+	u.challengerName = ""
+	u.challengerRuns = 0
+	u.challengerAt = time.Time{}
 }
 
 // SupportUDP implements C.ProxyAdapter
