@@ -138,6 +138,26 @@ func checkTunName(tunName string) (ok bool) {
 	return true
 }
 
+func checkTunInterface(tunName string, netInterface *net.Interface, lookupErr error) error {
+	if lookupErr != nil {
+		return fmt.Errorf("TUN interface %q is missing: %w", tunName, lookupErr)
+	}
+	if netInterface == nil || netInterface.Flags&net.FlagUp == 0 {
+		return fmt.Errorf("TUN interface %q is down", tunName)
+	}
+	return nil
+}
+
+// HealthCheck reports whether the Windows TUN adapter is still present and up.
+// The caller uses it as a recovery signal after resume and during watchdog polls.
+func (l *Listener) HealthCheck() error {
+	if runtime.GOOS != "windows" {
+		return nil
+	}
+	netInterface, err := net.InterfaceByName(l.tunName)
+	return checkTunInterface(l.tunName, netInterface, err)
+}
+
 func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Listener, err error) {
 	if len(additions) == 0 {
 		additions = []inbound.Addition{

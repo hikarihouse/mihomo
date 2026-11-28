@@ -519,6 +519,7 @@ func ReCreateTun(tunConf LC.Tun, tunnel C.Tunnel) {
 		return
 	}
 
+	stopTunWatchdog()
 	closeTunListener()
 
 	if !tunConf.Enable {
@@ -530,6 +531,7 @@ func ReCreateTun(tunConf LC.Tun, tunnel C.Tunnel) {
 		return
 	}
 	tunLister = lister
+	startTunWatchdog(lister, tunConf, tunnel)
 
 	log.Infoln("[TUN] Tun adapter listening at: %s", tunLister.Address())
 }
@@ -725,5 +727,8 @@ func closeTunListener() {
 }
 
 func Cleanup() {
+	stopTunWatchdog()
+	tunMux.Lock()
+	defer tunMux.Unlock()
 	closeTunListener()
 }
