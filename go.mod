@@ -39,7 +39,7 @@ require (
 	github.com/metacubex/sing-quic v0.0.0-20260904234848-1c242664697a
 	github.com/metacubex/sing-shadowsocks v0.2.14
 	github.com/metacubex/sing-shadowsocks2 v0.2.8
-	github.com/metacubex/sing-tun v0.4.30
+	github.com/metacubex/sing-tun v0.4.31
 	github.com/metacubex/sing-vmess v0.2.5
 	github.com/metacubex/sing-wireguard v0.0.0-20261002050126-e5fa1a607406
 	github.com/metacubex/smux v0.0.0-20260105030934-d0c8756d3141
@@ -151,4 +151,4 @@ require (
 replace google.golang.org/protobuf => github.com/metacubex/protobuf-go v0.0.0-20260306035419-7ceee0674686
 
 // Include the Windows RAS/PPPoE default-route fix while preserving upstream imports.
-replace github.com/metacubex/sing-tun => github.com/ShelbyHell/sing-tun v0.4.30
+replace github.com/metacubex/sing-tun => github.com/hikarihouse/sing-tun v0.4.31
