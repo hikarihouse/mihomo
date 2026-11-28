@@ -30,6 +30,7 @@ import (
 	E "github.com/metacubex/sing/common/exceptions"
 	F "github.com/metacubex/sing/common/format"
 	"github.com/metacubex/sing/common/ranges"
+	"github.com/metacubex/sing/common/x/list"
 
 	"go4.org/netipx"
 	"golang.org/x/exp/maps"
@@ -50,6 +51,7 @@ type Listener struct {
 	tunStack tun.Stack
 
 	networkUpdateMonitor    tun.NetworkUpdateMonitor
+	networkUpdateCallback   *list.Element[tun.NetworkUpdateCallback]
 	defaultInterfaceMonitor tun.DefaultInterfaceMonitor
 	packageManager          tun.PackageManager
 	autoRedirect            tun.AutoRedirect
@@ -65,6 +67,9 @@ type Listener struct {
 	routeExcludeAddressSet   []*netipx.IPSet
 
 	dnsServerIp []string
+
+	networkUpdateAccess sync.Mutex
+	lastNetworkUpdate   time.Time
 }
 
 type ListenerHandler struct {
@@ -341,7 +346,12 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 
 	var networkUpdateMonitor tun.NetworkUpdateMonitor
 	var defaultInterfaceMonitor tun.DefaultInterfaceMonitor
-	if options.AutoRoute || options.AutoDetectInterface { // don't start NetworkUpdateMonitor because netlink banned by google on Android14+
+	monitorDefaultInterface := options.AutoRoute || options.AutoDetectInterface
+	monitorNetworkChanges := monitorDefaultInterface || runtime.GOOS == "windows"
+	if monitorNetworkChanges { // don't start NetworkUpdateMonitor because netlink banned by google on Android14+
+		// Windows can change the active route without changing the selected default
+		// interface (for example after resume or a PPPoE reconnect). Keep a direct
+		// network callback so cached DNS connections are also dropped in that case.
 		networkUpdateMonitor, err = tun.NewNetworkUpdateMonitor(log.SingLogger)
 		if err != nil {
 			err = E.Cause(err, "create NetworkUpdateMonitor")
@@ -354,39 +364,48 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 			return
 		}
 
-		overrideAndroidVPN := true
-		if disable, _ := strconv.ParseBool(os.Getenv("DISABLE_OVERRIDE_ANDROID_VPN")); disable {
-			overrideAndroidVPN = false
-		}
-		defaultInterfaceMonitor, err = tun.NewDefaultInterfaceMonitor(networkUpdateMonitor, log.SingLogger, tun.DefaultInterfaceMonitorOptions{InterfaceFinder: interfaceFinder, OverrideAndroidVPN: overrideAndroidVPN})
-		if err != nil {
-			err = E.Cause(err, "create DefaultInterfaceMonitor")
-			return
-		}
-		l.defaultInterfaceMonitor = defaultInterfaceMonitor
-		defaultInterfaceMonitor.RegisterCallback(func(defaultInterface *control.Interface, event int) {
-			if defaultInterface != nil {
-				log.Warnln("[TUN] default interface changed by monitor, => %s", defaultInterface.Name)
-			} else {
-				log.Errorln("[TUN] default interface lost by monitor")
-			}
-			iface.FlushCache()
-			resolver.ResetConnection() // reset resolver's connection after default interface changed
-		})
-		err = defaultInterfaceMonitor.Start()
-		if err != nil {
-			err = E.Cause(err, "start DefaultInterfaceMonitor")
-			return
+		if runtime.GOOS == "windows" {
+			l.networkUpdateCallback = networkUpdateMonitor.RegisterCallback(func() {
+				if l.refreshNetworkState() {
+					log.Infoln("[TUN] network route/interface changed; refreshed interface cache and DNS connections")
+				}
+			})
 		}
 
-		if options.AutoDetectInterface {
-			l.cDialerInterfaceFinder = &cDialerInterfaceFinder{
-				tunName:                 tunName,
-				defaultInterfaceMonitor: defaultInterfaceMonitor,
+		if monitorDefaultInterface {
+			overrideAndroidVPN := true
+			if disable, _ := strconv.ParseBool(os.Getenv("DISABLE_OVERRIDE_ANDROID_VPN")); disable {
+				overrideAndroidVPN = false
 			}
-			if !dialer.DefaultInterfaceFinder.CompareAndSwap(nil, l.cDialerInterfaceFinder) {
-				err = E.New("not allowed two tun listener using auto-detect-interface")
+			defaultInterfaceMonitor, err = tun.NewDefaultInterfaceMonitor(networkUpdateMonitor, log.SingLogger, tun.DefaultInterfaceMonitorOptions{InterfaceFinder: interfaceFinder, OverrideAndroidVPN: overrideAndroidVPN})
+			if err != nil {
+				err = E.Cause(err, "create DefaultInterfaceMonitor")
 				return
+			}
+			l.defaultInterfaceMonitor = defaultInterfaceMonitor
+			defaultInterfaceMonitor.RegisterCallback(func(defaultInterface *control.Interface, _ int) {
+				if defaultInterface != nil {
+					log.Infoln("[TUN] default route switched to %s (interface index %d)", defaultInterface.Name, defaultInterface.Index)
+				} else {
+					log.Warnln("[TUN] default route lost; waiting for the network to recover")
+				}
+				l.refreshNetworkState()
+			})
+			err = defaultInterfaceMonitor.Start()
+			if err != nil {
+				err = E.Cause(err, "start DefaultInterfaceMonitor")
+				return
+			}
+
+			if options.AutoDetectInterface {
+				l.cDialerInterfaceFinder = &cDialerInterfaceFinder{
+					tunName:                 tunName,
+					defaultInterfaceMonitor: defaultInterfaceMonitor,
+				}
+				if !dialer.DefaultInterfaceFinder.CompareAndSwap(nil, l.cDialerInterfaceFinder) {
+					err = E.New("not allowed two tun listener using auto-detect-interface")
+					return
+				}
 			}
 		}
 	}
@@ -424,6 +443,7 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 		ExcludeMACAddress:                     excludeMACAddress,
 		FileDescriptor:                        options.FileDescriptor,
 		InterfaceMonitor:                      defaultInterfaceMonitor,
+		Logger:                                log.SingLogger,
 		EXP_RecvMsgX:                          options.RecvMsgX,
 		EXP_SendMsgX:                          options.SendMsgX,
 		EXP_ProcessorsPerChannel:              options.ProcessorsPerChannel,
@@ -568,6 +588,22 @@ func (l *Listener) ruleUpdateCallback(ruleProvider P.RuleProvider) {
 	}
 }
 
+// refreshNetworkState invalidates interface and resolver state after a route
+// change. Windows may emit several notifications for one reconnect, so keep
+// the refresh rate bounded while still reacting quickly after resume.
+func (l *Listener) refreshNetworkState() bool {
+	now := time.Now()
+	l.networkUpdateAccess.Lock()
+	defer l.networkUpdateAccess.Unlock()
+	if !l.lastNetworkUpdate.IsZero() && now.Sub(l.lastNetworkUpdate) < time.Second {
+		return false
+	}
+	l.lastNetworkUpdate = now
+	iface.FlushCache()
+	resolver.ResetConnection()
+	return true
+}
+
 type toIpCidr interface {
 	ToIpCidr() *netipx.IPSet
 }
@@ -678,6 +714,10 @@ func parseRange[T constraints.Integer](uidRanges []ranges.Range[T], rangeList []
 func (l *Listener) Close() error {
 	l.closed = true
 	resolver.RemoveSystemDnsBlacklist(l.dnsServerIp...)
+	if l.networkUpdateCallback != nil && l.networkUpdateMonitor != nil {
+		l.networkUpdateMonitor.UnregisterCallback(l.networkUpdateCallback)
+		l.networkUpdateCallback = nil
+	}
 	if l.autoRedirectOutputMark != 0 {
 		dialer.DefaultRoutingMark.CompareAndSwap(l.autoRedirectOutputMark, 0)
 	}
